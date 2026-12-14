@@ -6,7 +6,7 @@ mappings for variable-size virtual network requests and substrate networks, and 
 offline Virtual Network Embedding (VNE).
 
 > Paper: *Virtual Network Embedding via Generative Sequence Modeling*
-> Code: `https://github.com/UESTC-LU/vne-gen` (replace the placeholder after uploading)
+> Code: `https://github.com/UESTC-LU/vne-gen`
 
 <p align="center">
 <b>Dual GNN encoders → structured [return, state, action] tokens → shared causal Transformer (GPT-2 small, frozen) with stage-specific LoRA adapters → two feasibility-masked pointer heads → interleaved min-hop routing and residual-resource updates</b>
@@ -19,13 +19,13 @@ offline Virtual Network Embedding (VNE).
 | Paper section | Module | Contents |
 |---|---|---|
 | III-A Networks, resources, mappings | `vne_gen/problem/` | substrate / request / mapping model, revenue (Eq. 1), routed-resource cost (Eq. 2), R2C and R2C-LT, min-hop feasible routing with lexicographic tie-break (Eq. 5), feasibility masks, the shared mapping validator, GEANT / Waxman substrates, Poisson–exponential workloads |
-| III-B Operating settings, VI-A Simulator | `vne_gen/env/` | request-level mapping process (state machine of Algorithm 1), rewards (Eq. 6), return-to-go (Eq. 7), event-driven online simulator |
+| III-C Operating settings, VI-A Simulator | `vne_gen/env/` | request-level mapping process (state machine of Algorithm 1), rewards (Eq. 6), return-to-go (Eq. 7), event-driven online simulator |
 | IV-B Architecture | `vne_gen/model/` | `GraphEncoder` (three-layer message passing), `CausalBackbone` (GPT-2 small + `LoRAConv1D` stage adapters), `VNEGenModel` (structured token blocks, K-block causal context, two-pass decoding, masked pointer heads) |
 | IV-C Offline training | `vne_gen/data/`, `vne_gen/train/` | corpus collection from GRC/NRM/NEA-Rank, state features, trajectory dataset with K-block windows, AdamW trainer with uncertainty-weighted losses, size-conditioned return table `R*(n)` |
-| Algorithm 1 | `vne_gen/generator/` | `VNEGenGenerator`: greedy (online) and stochastic (offline) decoding, fixed-ordering ablation |
-| V Generator–Selector, Algorithm 2 | `vne_gen/selector/` | proposals with allocation-signature deduplication, exact selection ILPs (Eq. 3 / Eq. 4, HiGHS or Gurobi), selector-derived capacity profiles (Eq. 10 / Eq. 11), multi-round candidate-pool expansion, early stopping / fixed rounds |
+| Algorithm 1 | `vne_gen/generator/` | `VNEGenGenerator`: stochastic decoding in all three settings, fixed-ordering ablation |
+| V Generator–Selector, Algorithm 2 | `vne_gen/selector/` | proposals with allocation-signature deduplication, selection ILPs (Eqs. 9–10, HiGHS or Gurobi), selector-derived capacity profiles (Eqs. 11–12), multi-round candidate-pool expansion, early stopping / fixed rounds |
 | II, VI Baselines | `vne_gen/heuristics/`, `vne_gen/baselines/` | GRC-Rank, NRM-Rank, NEA-Rank, a compact MCTS, adapter for external learned baselines |
-| VI Evaluation | `vne_gen/eval/`, `scripts/` | online, generalization, offline, time-aware, runtime/memory, small-instance full-space optimum (Eq. 12), Student-t and paired confidence intervals, figure scripts |
+| VI Evaluation | `vne_gen/eval/`, `scripts/` | online, generalization, offline, time-aware, runtime/memory, small-instance optimality gap (Eq. 13), Student-t and paired confidence intervals, figure scripts |
 
 ## Installation
 
@@ -45,11 +45,18 @@ Requirements: Python ≥ 3.9, PyTorch ≥ 2.0, `transformers` ≥ 4.30 (for the 
 The 40-node GEANT topology (`vne_gen/data/topologies/Geant2012.gml`) comes from the Internet Topology Zoo
 (Knight et al., 2011) and is redistributed under its CC BY 3.0 licence.
 
+## Reproduction scope
+
+The released implementation does not include the original checkpoint, training corpus or Table III inputs.
+Matching the attempt count alone does not reproduce the reported trajectories. Training writes actual
+parameter and update counts to `training_summary.json`. Compare these with the original run before using
+new measurements as a reproduction. See [the protocol notes](docs/REPRODUCING.md).
+
 ## Quick start
 
 ```bash
 # 1) offline corpus from the three ranking heuristics on GEANT workloads (Sec. IV-C)
-python scripts/collect_data.py --out data/corpus_geant.pkl.gz --attempts 75000 --seed 12345
+python scripts/collect_data.py --out data/corpus_geant.pkl.gz --attempts 74909 --seed 12345
 
 # 2) train the generator (GPT-2-small backbone, K = 3, stage-specific LoRA; Sec. VI-A)
 python scripts/train.py --config configs/paper.yaml --corpus data/corpus_geant.pkl.gz --out runs/paper
@@ -65,7 +72,9 @@ python scripts/eval_time_aware.py --checkpoint runs/paper/vne_gen.pt --sources v
 
 `bash scripts/smoke_test.sh` runs the entire pipeline with a tiny randomly initialised model in a few
 minutes on a CPU (it checks that everything executes; the numbers it produces are meaningless).
-`bash scripts/run_all.sh` reproduces every experiment of Sec. VI and the figures; see
+`bash scripts/run_all.sh` runs the bundled reference experiments. It requires the external implementations for
+the complete baseline comparison and the original seven instances for [Table III](docs/TABLE_III.md).
+Use `CORPUS`, `CKPT`, and `TABLE_III_DIR` to supply archived inputs. See
 [`docs/REPRODUCING.md`](docs/REPRODUCING.md) for the mapping between scripts, paper tables and figures.
 
 ## Using the generator from Python
@@ -81,15 +90,15 @@ gen = load_generator("runs/paper/vne_gen.pt")                       # frozen gen
 substrate = load_geant(np.random.default_rng(0))
 requests = generate_workload(np.random.default_rng(1), 1000, lam=0.06)
 
-# online VNE: one greedy call per arrival, immediate commitment
+# online VNE: one stochastic call per arrival, immediate commitment
 print(run_online(substrate, requests, gen).summary())
 
-# offline VNE: Algorithm 2 with selector-derived capacity profiles (Eq. 10) and the exact ILP (Eq. 3)
+# offline VNE: Algorithm 2 with selector-derived capacity profiles (Eq. 11) and the pool ILP (Eq. 9)
 offline = CandidatePoolSelector(substrate, requests[:100], gen, SelectorConfig(setting="off", rounds=5)).run()
 print(offline.summary())
 
-# time-aware offline VNE: activity-indexed capacities (Eq. 4) and profiles (Eq. 11)
-ta = CandidatePoolSelector(substrate, requests[:50], gen, SelectorConfig(setting="ta", rounds=5)).run()
+# time-aware offline VNE: activity-indexed pool constraints (Eq. 10) and profiles (Eq. 12)
+ta = CandidatePoolSelector(substrate, requests[:50], gen, SelectorConfig(setting="ta", rounds=5, fixed_rounds=True, time_limit=None, require_optimal=True)).run()
 print(ta.summary())
 ```
 
@@ -113,8 +122,8 @@ protocol (see `vne_gen/baselines/external.py` and `docs/EXTERNAL_BASELINES.md`).
   half-action token for `v_k` and reads `h^S_k` there. Both passes share the backbone and use separate LoRA
   factors `W_z = W + B_z A_z` (original parameters frozen).
 * **Offline training.** NLL of both stages over emitted action pairs only, combined with learned
-  uncertainty weights; `R*(n)` is the maximum initial return per request size in the corpus and is stored in
-  the checkpoint. Online decoding is greedy with `R*(|V_r|)`; offline decoding is stochastic with `ρ R*`.
+  uncertainty weights; `R*(n)` is the maximum initial return per request size in the training split and is stored in
+  the checkpoint. All three settings use stochastic decoding at `R*(|V_r|) = 1 + γ(|V_r|)` (Eq. 8).
 * **Selectors.** Proposals are deduplicated by allocation signature. Algorithm 2 re-solves the ILP over the
   accumulated pools after every round, keeps `B_best`, and derives next-round profiles from the selected
   allocations of the *other* requests (componentwise minimum over the request's activity interval in the
@@ -131,7 +140,7 @@ simulator and validator.
 
 ## Configuration
 
-`configs/paper.yaml` is the evaluated configuration (12-layer GPT-2-small backbone with hidden size 768,
+`configs/paper.yaml` is the reference configuration (12-layer GPT-2-small backbone with hidden size 768,
 `K = 3`, two three-layer GNN encoders with 128-dimensional outputs, LoRA rank 64, AdamW with learning rate
 1e-4, weight decay 1e-4, 2,000 warm-up steps, gradient clipping 0.5). Every field can be overridden on the
 command line, e.g. `--set model.shared_adapter=true train.epochs=5`. The ablations of Sec. VI-C are
@@ -141,7 +150,7 @@ command line, e.g. `--set model.shared_adapter=true train.epochs=5`. The ablatio
 
 ```
 vne-gen/
-├── configs/            paper.yaml (evaluated configuration), tiny.yaml (smoke test)
+├── configs/            paper.yaml (reference configuration), tiny.yaml (smoke test)
 ├── docs/               REPRODUCING.md, EXTERNAL_BASELINES.md, paper_code_link.tex
 ├── scripts/            collect_data.py, train.py, eval_*.py, plot_results.py, run_all.sh, run_ablations.sh, smoke_test.sh
 ├── tests/              pytest suite
