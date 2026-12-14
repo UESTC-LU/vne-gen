@@ -1,7 +1,7 @@
 """Offline training loop (Sec. IV-C).
 
 The two pointer stages are trained by negative log-likelihood over the emitted action pairs of the corpus,
-combined with learned uncertainty weights [30]:
+combined with learned uncertainty weights [35]:
 
 .. math:: \\mathcal L_{total} = \\frac{\\mathcal L_V}{2e^{2\\alpha_V}} + \\frac{\\mathcal L_S}{2e^{2\\alpha_S}} + \\alpha_V + \\alpha_S .
 
@@ -18,8 +18,8 @@ import logging
 import math
 import os
 import time
-from dataclasses import asdict, dataclass, field, fields
-from typing import Any, Dict, List, Optional, Sequence
+from dataclasses import asdict
+from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 import torch
@@ -27,7 +27,6 @@ from torch.utils.data import DataLoader
 
 from ..data.dataset import Example, TrajectoryDataset, collate_examples
 from ..data.features import FeatureConfig
-from ..model.config import ModelConfig
 from ..model.vne_gen import VNEGenModel, batch_to_tensors
 from .config import TrainConfig
 
@@ -48,6 +47,31 @@ class _Collate:
 
 def _make_collate(K: int) -> _Collate:
     return _Collate(K)
+
+
+def match_training_budget(cfg: TrainConfig, full_checkpoint: str) -> None:
+    """Use completed updates, independent of the number of examples after filtering."""
+    checkpoint = torch.load(full_checkpoint, map_location="cpu", weights_only=True)
+    steps = checkpoint.get("extra", {}).get("step")
+    batch_size = checkpoint.get("train_config", {}).get("batch_size")
+    if not all(type(n) is int and n > 0 for n in (steps, batch_size)):
+        raise ValueError("Full checkpoint requires positive integer extra.step and train_config.batch_size")
+    cfg.max_steps, cfg.batch_size = steps, batch_size
+
+
+def parameter_report(model: VNEGenModel) -> dict:
+    """Count shared parameters once. Keep the LoRA factors separate from the frozen backbone."""
+    groups = {}
+    for name, param in model.named_parameters():
+        group = name.split(".", 1)[0]
+        if group == "backbone" and (".A." in name or ".B." in name):
+            group = "backbone_lora"
+        counts = groups.setdefault(group, {"total": 0, "trainable": 0})
+        counts["total"] += param.numel()
+        if param.requires_grad:
+            counts["trainable"] += param.numel()
+    total, trainable = model.parameter_counts()
+    return {"total": total, "trainable": trainable, "by_module": groups}
 
 
 def save_checkpoint(path: str, model: VNEGenModel, return_table: Dict[int, float], train_cfg: TrainConfig,
@@ -88,11 +112,12 @@ class Trainer:
             return 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
         return 1.0
 
-    def _run_batch(self, batch: Dict[str, np.ndarray], train: bool) -> Dict[str, float]:
+    def _run_batch(self, batch: Dict[str, np.ndarray], train: bool, steps_per_attempt: float) -> Dict[str, float]:
         tb = batch_to_tensors(batch, self.device)
         with torch.autocast(device_type=self.device.type, enabled=self.cfg.amp and self.device.type == "cuda"):
             out = self.model(tb)
-            losses = self.model.losses(out, tb, per_trajectory=self.cfg.per_trajectory_loss)
+            losses = self.model.losses(out, tb, per_trajectory=self.cfg.per_trajectory_loss,
+                                       steps_per_attempt=steps_per_attempt)
         if train:
             self.optimizer.zero_grad(set_to_none=True)
             losses["loss"].backward()
@@ -108,7 +133,7 @@ class Trainer:
         for i, batch in enumerate(loader):
             if max_batches is not None and i >= max_batches:
                 break
-            res = self._run_batch(batch, train=False)
+            res = self._run_batch(batch, train=False, steps_per_attempt=loader.dataset.steps_per_attempt)
             for k, v in res.items():
                 agg.setdefault(k, []).append(v)
         self.model.train()
@@ -117,6 +142,8 @@ class Trainer:
     def fit(self, dataset: TrajectoryDataset, return_table: Dict[int, float], feature_cfg: FeatureConfig,
             val_dataset: Optional[TrajectoryDataset] = None, checkpoint_name: str = "vne_gen.pt") -> str:
         cfg = self.cfg
+        if cfg.batch_size < 1 or len(dataset) < cfg.batch_size:
+            raise ValueError(f"Need at least one full batch, got {len(dataset)} examples and batch size {cfg.batch_size}")
         torch.manual_seed(cfg.seed)
         collate = _make_collate(self.model.K)
         loader = DataLoader(dataset, batch_size=cfg.batch_size, shuffle=True, collate_fn=collate,
@@ -125,8 +152,9 @@ class Trainer:
         if val_dataset is not None and len(val_dataset) > 0:
             val_loader = DataLoader(val_dataset, batch_size=cfg.batch_size, shuffle=False, collate_fn=collate,
                                     num_workers=min(cfg.num_workers, 2))
-        steps_per_epoch = max(1, len(loader))
-        total_steps = cfg.max_steps if cfg.max_steps is not None else cfg.epochs * steps_per_epoch
+        total_steps = cfg.max_steps if cfg.max_steps is not None else cfg.epochs * len(loader)
+        if total_steps < 1:
+            raise ValueError("Training requires at least one optimizer update")
         ckpt_path = os.path.join(self.out_dir, checkpoint_name)
         self.model.train()
         t0 = time.time()
@@ -136,7 +164,7 @@ class Trainer:
             for batch in loader:
                 for g in self.optimizer.param_groups:
                     g["lr"] = cfg.lr * self._lr_factor(total_steps)
-                res = self._run_batch(batch, train=True)
+                res = self._run_batch(batch, train=True, steps_per_attempt=dataset.steps_per_attempt)
                 self.step += 1
                 if self.step % cfg.log_every == 0:
                     res.update({"step": self.step, "epoch": epoch, "lr": self.optimizer.param_groups[0]["lr"],
@@ -160,6 +188,21 @@ class Trainer:
                         extra={"step": self.step, "val": final_val, "train_time_s": time.time() - t0})
         with open(os.path.join(self.out_dir, "history.json"), "w") as f:
             json.dump(self.history, f, indent=1)
+        summary = {
+            "model_config": self.model.cfg.to_dict(),
+            "train_config": cfg.to_dict(),
+            "parameters": parameter_report(self.model),
+            "optimizer_steps": self.step,
+            "batch_size": cfg.batch_size,
+            "train_attempts": len(dataset.records),
+            "completed_attempts": sum(int(rec.success) for rec in dataset.records),
+            "train_transitions": len(dataset),
+            "train_steps_per_attempt": dataset.steps_per_attempt,
+            "validation_transitions": len(val_dataset) if val_dataset is not None else 0,
+            "return_table": return_table,
+        }
+        with open(os.path.join(self.out_dir, "training_summary.json"), "w") as f:
+            json.dump(summary, f, indent=2)
         return ckpt_path
 
 
