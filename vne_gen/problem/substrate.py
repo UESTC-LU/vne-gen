@@ -36,7 +36,7 @@ class CapacityProfile:
         return CapacityProfile(self.node.copy(), self.link.copy())
 
     def minimum(self, other: "CapacityProfile") -> "CapacityProfile":
-        """Componentwise minimum (used by the time-aware profile, Eq. 11)."""
+        """Componentwise minimum (used by the time-aware profile, Eq. 12)."""
         return CapacityProfile(np.minimum(self.node, other.node), np.minimum(self.link, other.link))
 
     def subtract(self, node_alloc: np.ndarray, link_alloc: np.ndarray) -> "CapacityProfile":

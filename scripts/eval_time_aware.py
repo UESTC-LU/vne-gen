@@ -29,8 +29,12 @@ def main() -> None:
     p.add_argument("--seeds", default="0,1,2,3,4,5,6")
     p.add_argument("--episode-size", type=int, default=50)
     p.add_argument("--rounds", type=int, default=5)
-    p.add_argument("--fixed-rounds", action="store_true")
-    p.add_argument("--time-limit", type=float, default=300.0)
+    stopping = p.add_mutually_exclusive_group()
+    stopping.add_argument("--fixed-rounds", dest="fixed_rounds", action="store_true", default=True)
+    stopping.add_argument("--early-stop", dest="fixed_rounds", action="store_false",
+                          help="Optional exploratory mode outside the five-round study")
+    p.add_argument("--time-limit", type=float, default=None, help="Optional seconds per ILP (default unlimited)")
+    p.add_argument("--allow-incumbent", action="store_true", help="Allow non-optimal pool solves outside Table II")
     p.add_argument("--no-sequential", action="store_true")
     p.add_argument("--temperature", type=float, default=1.0)
     p.add_argument("--device", default=None)
@@ -48,7 +52,7 @@ def main() -> None:
                               arrival_rates=[float(x) for x in args.rates.split(",")],
                               seeds=[int(x) for x in args.seeds.split(",")], rounds=args.rounds,
                               fixed_rounds=args.fixed_rounds, time_limit=args.time_limit,
-                              run_sequential=not args.no_sequential)
+                              require_optimal=not args.allow_incumbent, run_sequential=not args.no_sequential)
     result = evaluate_time_aware(sources, cfg, out_path=args.out)
     log = logging.getLogger("eval_time_aware")
     for key, summ in result["summary"].items():

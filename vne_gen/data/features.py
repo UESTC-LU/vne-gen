@@ -9,6 +9,7 @@ GEANT can be applied to unseen 100- and 500-node substrates without retraining.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from weakref import ref
 from typing import Dict, List, Optional
 
 import numpy as np
@@ -59,6 +60,7 @@ class _SubstrateStatic:
     """Per-substrate static quantities, cached across states."""
 
     def __init__(self, substrate: Substrate) -> None:
+        self.owner = ref(substrate)  # ids can be reused for another evaluation seed
         n, m = substrate.num_nodes, substrate.num_links
         self.degree = np.array([substrate.degree(u) for u in range(n)], dtype=np.float64)
         self.max_degree = float(self.degree.max()) if n else 1.0
@@ -77,7 +79,7 @@ _STATIC_CACHE: Dict[int, _SubstrateStatic] = {}
 def _static(substrate: Substrate) -> _SubstrateStatic:
     key = id(substrate)
     st = _STATIC_CACHE.get(key)
-    if st is None or st.base_link.shape[0] != substrate.num_links:
+    if st is None or st.owner() is not substrate:
         st = _SubstrateStatic(substrate)
         if len(_STATIC_CACHE) > 64:
             _STATIC_CACHE.clear()

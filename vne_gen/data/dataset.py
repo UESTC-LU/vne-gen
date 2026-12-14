@@ -107,6 +107,11 @@ class TrajectoryDataset:
     def __len__(self) -> int:
         return len(self.index)
 
+    @property
+    def steps_per_attempt(self) -> float:
+        """Mean emitted length, counting zero-action attempts in the denominator."""
+        return len(self.index) / len(self.records) if self.records else 0.0
+
     def __getitem__(self, idx: int) -> Example:
         a, k = self.index[idx]
         rec = self.records[a]
@@ -124,6 +129,9 @@ class TrajectoryDataset:
                     raise RuntimeError("attempt terminated before the indexed decision during replay")
         v_k, u_k = rec.actions[k]
         fs_mask = attempt.feasible_substrate_mask(v_k)
+        if not (0 <= u_k < fs_mask.size and fs_mask[u_k] and window[-1].fv_mask[v_k]):
+            raise ValueError(f"Masked training action at attempt {a}, step {k}. "
+                             "Check the corpus for a placeholder emitted on placement failure.")
         actions = np.asarray(rec.actions[start : k + 1], dtype=np.int64).reshape(-1, 2)
         return Example(
             window=window,

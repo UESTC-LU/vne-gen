@@ -57,7 +57,7 @@ def waxman_substrate(
     cap_high: int = 100,
     name: Optional[str] = None,
 ) -> Substrate:
-    """A connected Waxman random graph [34] with sampled capacities (used for the unseen 100/500-node substrates)."""
+    """A connected Waxman random graph [37] with sampled capacities (used for the unseen 100/500-node substrates)."""
     seed = int(rng.integers(0, 2**31 - 1))
     for attempt in range(1000):
         g = nx.waxman_graph(num_nodes, beta=beta, alpha=alpha, seed=seed + attempt)

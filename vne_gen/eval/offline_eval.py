@@ -14,7 +14,7 @@ import numpy as np
 from ..env.simulator import run_online
 from ..problem.generators import WorkloadConfig, generate_request_set
 from ..selector.offline import CandidatePoolSelector, SelectorConfig
-from .online_eval import build_substrate
+from .online_eval import build_substrate, decoding_metadata, seeded_solver
 from .stats import summarize_runs
 
 logger = logging.getLogger(__name__)
@@ -34,6 +34,7 @@ class OfflineEvalConfig:
     run_joint: bool = True
     workload: WorkloadConfig = field(default_factory=WorkloadConfig)
     reference: str = "NEA-Rank"
+    require_optimal: bool = False
 
 
 def request_set_for(seed: int, size: int, cfg: WorkloadConfig = WorkloadConfig()):
@@ -50,18 +51,21 @@ def evaluate_offline(sources: Dict[str, object], cfg: OfflineEvalConfig, out_pat
             requests = request_set_for(seed, N, cfg.workload)
             for name, source in sources.items():
                 if cfg.run_sequential and hasattr(source, "embed"):
-                    res = run_online(substrate, requests, source, with_departures=False)
+                    res = run_online(substrate, requests, seeded_solver(source, seed), with_departures=False)
                     entry = {"variant": "sequential", "source": name, "seed": seed, "N": N,
                              "revenue": res.total_revenue, "total_cost": res.total_cost, "r2c_lt": res.r2c_lt,
-                             "mean_r2c": res.mean_r2c, "num_selected": len(res.admitted)}
+                             "mean_r2c": res.mean_r2c, "num_selected": len(res.admitted),
+                             **decoding_metadata(source)}
                     runs.append(entry)
                     logger.info("sequential %s | N=%d seed=%d | revenue %.1f", name, N, seed, res.total_revenue)
                 if cfg.run_joint:
                     scfg = SelectorConfig(setting="off", rounds=cfg.rounds, schedule=cfg.schedule,
                                           fixed_rounds=cfg.fixed_rounds, time_limit=cfg.time_limit,
-                                          profile_mode=cfg.profile_mode, seed=seed)
+                                          profile_mode=cfg.profile_mode, seed=seed,
+                                          require_optimal=cfg.require_optimal)
                     out = CandidatePoolSelector(substrate, requests, source, scfg).run()
-                    entry = {"variant": "joint", "source": name, "seed": seed, "N": N, **out.summary()}
+                    entry = {"variant": "joint", "source": name, "seed": seed, "N": N,
+                             **out.summary(), **decoding_metadata(source, joint=True)}
                     runs.append(entry)
                     logger.info("joint %s | N=%d seed=%d | revenue %.1f (%d rounds)", name, N, seed, out.revenue, len(out.rounds))
     summary = {}

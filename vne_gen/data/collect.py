@@ -58,7 +58,7 @@ def _collect_with_solver(
 
 def collect_corpus(
     substrate: Substrate,
-    total_attempts: int = 75000,
+    total_attempts: int = 74909,
     mix: Dict[str, float] = None,
     arrival_rates: Sequence[float] = (0.04, 0.05, 0.06, 0.07, 0.08, 0.09),
     arrivals_per_episode: int = 1000,
@@ -70,8 +70,17 @@ def collect_corpus(
     rng = np.random.default_rng(seed)
     records: List[AttemptRecord] = []
     sources: Dict[str, int] = {}
-    for name, frac in mix.items():
-        n = int(round(total_attempts * frac))
+    if total_attempts < 1 or arrivals_per_episode < 1:
+        raise ValueError("attempts and arrivals per episode must be positive")
+    weights = np.array(list(mix.values()), dtype=float)
+    if not np.isfinite(weights).all() or np.any(weights < 0) or not np.isclose(weights.sum(), 1.0):
+        raise ValueError("mixture shares must be nonnegative and sum to 1")
+    # Largest-remainder apportionment keeps the exact attempt budget even
+    # when the requested mixture gives fractional counts (e.g. 74,909).
+    quotas = total_attempts * (weights / weights.sum())
+    counts = np.floor(quotas).astype(int)
+    counts[np.argsort(counts - quotas, kind="stable")[:total_attempts - counts.sum()]] += 1
+    for name, n in zip(mix, counts.tolist()):
         solver = make_rank_solver(name)
         recs = _collect_with_solver(substrate, solver, rng, n, arrival_rates, arrivals_per_episode, workload_cfg, solver.name)
         sources[solver.name] = len(recs)

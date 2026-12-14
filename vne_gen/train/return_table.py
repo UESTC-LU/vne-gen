@@ -4,8 +4,8 @@ For each request size ``n`` the deployment target is the largest initial return 
 
 .. math:: R^\\star(n)=\\max_{\\tau\\in\\mathcal D_{map}:|V_\\tau|=n} R_0^\\tau,\\qquad n\\in\\{2,\\dots,10\\}.
 
-The table is stored with the checkpoint; online decoding uses :math:`R_0^{on}=R^\\star(|V_r|)` and offline
-decoding :math:`R_0^{off}(\\rho)=\\rho R^\\star(|V_r|)`.
+All three paper settings use this same checkpoint table. In Eq. (8) the
+target efficiency is gamma(n) = R*(n) - 1, and the initial return is 1 + gamma(n).
 """
 
 from __future__ import annotations

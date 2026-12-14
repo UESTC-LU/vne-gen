@@ -8,7 +8,7 @@ substrate location.  After the placement the newly activated virtual links
 
 are routed one by one (sorted by non-increasing bandwidth demand, stable with respect to the original
 neighbour-iteration order), each route reserving bandwidth before the next link is routed (Eq. 5).  If the
-placement or any route is infeasible, all tentative reservations of the decision are rolled back and the
+placement or any route is infeasible, all tentative reservations of the attempt are rolled back and the
 attempt terminates with failure.  Rewards follow Eq. (6):
 
 * ``+1/|V_r|`` for a feasible non-terminal decision,
@@ -26,7 +26,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
-from ..problem.feasibility import feasible_substrate_mask, feasible_virtual_nodes
+from ..problem.feasibility import feasible_substrate_mask, feasible_virtual_nodes, is_feasible
 from ..problem.mapping import Mapping, mapping_cost, r2c
 from ..problem.request import Request, request_revenue
 from ..problem.routing import min_hop_feasible_path
@@ -147,11 +147,12 @@ class MappingAttempt:
 
     # ------------------------------------------------------------------ transitions
     def terminate_empty(self) -> float:
-        """Terminate because :math:`\\mathcal F_V(s_k)=\\emptyset` (no action pair is emitted)."""
+        """No host for the prescribed teacher node, or no feasible generator action."""
         assert not self.done
         self.done = True
         self.success = False
         self.failure_reason = "empty_feasible_set"
+        self._rollback()
         self.terminal_reward = -self._unit
         return self.terminal_reward
 
@@ -190,6 +191,9 @@ class MappingAttempt:
         self.link_paths.update(new_paths)
         self.excess_cost += excess
         if len(self.placed) == req.num_nodes:
+            # Algorithm 1, line 21. Check the whole proposal against the original snapshot.
+            if not is_feasible(req, Mapping(self.node_map, self.link_paths), self.substrate, self.supplied):
+                return self._fail("validation_failed")
             self.done = True
             self.success = True
             reward = self.r2c + self._unit
@@ -198,8 +202,19 @@ class MappingAttempt:
         self.rewards.append(float(reward))
         return float(reward), self.done
 
+    def _rollback(self) -> None:
+        """Discard the partial mapping but retain emitted actions and rewards for training."""
+        self.residual_node = self.supplied.node.copy()
+        self.residual_link = self.supplied.link.copy()
+        self.placed.clear()
+        self.used_substrate.clear()
+        self.link_paths.clear()
+        self.node_map = [-1] * self.request.num_nodes
+        self.order.clear()
+        self.excess_cost = 0.0
+
     def _fail(self, reason: str) -> Tuple[float, bool]:
-        # tentative reservations were never committed, so the residual state is unchanged (rollback)
+        self._rollback()
         self.done = True
         self.success = False
         self.failure_reason = reason
@@ -248,4 +263,6 @@ def replay_attempt(substrate: Substrate, record: AttemptRecord, upto: Optional[i
         _, done = attempt.step(v, u)
         if done and k < n - 1:
             raise RuntimeError("recorded attempt terminated earlier than expected during replay")
+    if upto is None and not attempt.done and record.terminal_reward < 0:
+        attempt.terminate_empty()
     return attempt

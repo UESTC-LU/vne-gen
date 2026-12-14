@@ -113,17 +113,12 @@ class RankSolver:
         v_order = self.virtual_order(request)
         u_order = self.substrate_order(substrate, profile)
         for v in v_order:
-            feasible_v = attempt.feasible_virtual_nodes()
-            if not feasible_v:
+            fits = attempt.feasible_substrate_mask(v)
+            if not np.any(fits):
+                # Sec. IV-C: a teacher's prescribed node may be blocked even
+                # while other unplaced nodes are feasible. No action is emitted.
                 attempt.terminate_empty()
                 break
-            if v not in feasible_v:
-                # the ranked node cannot be placed anywhere: emit the pair on the best unused substrate node so
-                # that the failure is recorded as a placement-infeasible decision (lower return, Sec. IV-A)
-                u = next(u for u in u_order if u not in attempt.used_substrate)
-                attempt.step(v, u)
-                break
-            fits = attempt.feasible_substrate_mask(v)
             u = next(u for u in u_order if fits[u])
             _, done = attempt.step(v, u)
             if done:

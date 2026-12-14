@@ -25,7 +25,8 @@ def main() -> None:
     p.add_argument("--checkpoint", default=None)
     p.add_argument("--methods", default="vne_gen,grc,nrm,nea")
     p.add_argument("--substrates", default="geant,waxman100,waxman500")
-    p.add_argument("--calls", type=int, default=100)
+    p.add_argument("--calls", type=int, default=100, help="common successful instances per bucket")
+    p.add_argument("--max-attempts", type=int, default=None, help="per-bucket limit (default: 100 times --calls)")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--device", default=None)
     p.add_argument("--out", default="results/runtime.json")
@@ -43,12 +44,11 @@ def main() -> None:
             raise SystemExit("--checkpoint is required when vne_gen is among the methods")
         methods = {"VNE-Gen": gen, **methods}
         log.info("checkpoint loading took %.1fs (excluded from per-call latency)", load_time)
-    cfg = RuntimeConfig(substrates=[s for s in args.substrates.split(",")], calls_per_config=args.calls, seed=args.seed)
-    result = measure_runtime(methods, cfg, out_path=args.out)
-    if load_time is not None:
-        result["checkpoint_load_time_s"] = load_time
+    cfg = RuntimeConfig(substrates=[s for s in args.substrates.split(",")], calls_per_config=args.calls,
+                        seed=args.seed, max_attempts=args.max_attempts)
+    result = measure_runtime(methods, cfg, out_path=args.out, checkpoint_load_time_s=load_time)
     for row in result["rows"]:
-        log.info("%-10s %-10s %-6s mean %.4fs  p99 %.4fs  rate %.2f req/s  (%d ok / %d calls)", row["method"],
+        log.info("%-10s %-10s %-6s mean %.4fs  p99 %.4fs  rate %.2f req/s  (%d paired / %d calls)", row["method"],
                  row["substrate"], row["bucket"], row["mean_latency_s"], row["p99_latency_s"],
                  row["sequential_rate_rps"], row["successful_calls"], row["attempted_calls"])
     log.info("results written to %s", args.out)

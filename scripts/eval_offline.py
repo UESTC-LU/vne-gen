@@ -8,7 +8,7 @@ Examples:
     # proposal-source comparison (Table I): two fixed rounds at N in {50,100}, five at N = 50
     python scripts/eval_offline.py --checkpoint ... --sources vne_gen,grc,nrm,nea,portfolio --sizes 50,100 \
         --rounds 2 --fixed-rounds --no-sequential --out results/offline_sources_2r.json
-    # capacity-profile comparison: selector-derived (Eq. 10) vs. base profile
+    # capacity-profile comparison: selector-derived (Eq. 11) vs. base profile
     python scripts/eval_offline.py --checkpoint ... --sources vne_gen --sizes 50 --rounds 5 --fixed-rounds \
         --profile-mode base --no-sequential --out results/offline_profile_base.json
     # candidate-pool expansion control: one round with two calls per request
@@ -49,8 +49,10 @@ def main() -> None:
     p.add_argument("--rounds", type=int, default=5)
     p.add_argument("--schedule", default="1.0", help="return scales per round, see parse_schedule")
     p.add_argument("--fixed-rounds", action="store_true", help="complete every prescribed round (no early stopping)")
-    p.add_argument("--profile-mode", default="selector", help="selector (Eq. 10) | base")
-    p.add_argument("--time-limit", type=float, default=300.0)
+    p.add_argument("--profile-mode", default="selector", help="selector (Eq. 11) | base")
+    p.add_argument("--time-limit", type=float, default=None,
+                   help="Seconds per solve (300 for end-to-end, unlimited for fixed-round controls)")
+    p.add_argument("--require-optimal", action="store_true", help="Require optimal pool solves, even with early stopping")
     p.add_argument("--no-sequential", action="store_true")
     p.add_argument("--no-joint", action="store_true")
     p.add_argument("--temperature", type=float, default=1.0)
@@ -65,10 +67,12 @@ def main() -> None:
         if gen is None:
             raise SystemExit("--checkpoint is required when vne_gen is among the sources")
         sources = {"VNE-Gen": gen, **sources}
+    exact = args.fixed_rounds or args.require_optimal
+    limit = args.time_limit if args.time_limit is not None or exact else 300.0
     cfg = OfflineEvalConfig(substrate=args.substrate, request_set_sizes=[int(x) for x in args.sizes.split(",")],
                             seeds=[int(x) for x in args.seeds.split(",")], rounds=args.rounds,
                             schedule=parse_schedule(args.schedule), fixed_rounds=args.fixed_rounds,
-                            time_limit=args.time_limit, profile_mode=args.profile_mode,
+                            time_limit=limit, require_optimal=exact, profile_mode=args.profile_mode,
                             run_sequential=not args.no_sequential, run_joint=not args.no_joint)
     result = evaluate_offline(sources, cfg, out_path=args.out)
     log = logging.getLogger("eval_offline")

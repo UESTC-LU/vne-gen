@@ -50,6 +50,17 @@ def workload_for(seed: int, lam: float, num_arrivals: int, cfg: WorkloadConfig =
     return generate_workload(rng, num_arrivals, lam, cfg)
 
 
+def seeded_solver(solver, seed: int):
+    """Bind VNE-Gen's sequential draws to the run seed without changing the external solver API."""
+    return solver.with_decoding_seed(seed) if hasattr(solver, "with_decoding_seed") else solver
+
+
+def decoding_metadata(solver, joint: bool = False) -> dict:
+    if hasattr(solver, "decoding_settings"):
+        return {"decoding": solver.decoding_settings(joint=joint)}
+    return {}
+
+
 def evaluate_online(
     solvers: Dict[str, Solver],
     cfg: OnlineEvalConfig,
@@ -68,8 +79,10 @@ def evaluate_online(
             workload = workload_for(seed, lam, cfg.num_arrivals, cfg.workload)
             for name in solvers:
                 solver = solver_factory(name, seed) if solver_factory else solvers[name]
+                solver = seeded_solver(solver, seed)
                 res = run_online(substrate, workload, solver, num_arrivals=cfg.num_arrivals)
                 entry = res.summary()
+                entry.update(decoding_metadata(solver))
                 entry.update({"solver": name, "seed": seed, "lambda": lam, "substrate": cfg.substrate})
                 runs.append(entry)
                 logger.info("%s | lambda %.3f | seed %d | revenue %.1f | admitted %d | R2C-LT %.3f",

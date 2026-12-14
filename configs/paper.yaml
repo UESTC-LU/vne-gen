@@ -1,4 +1,4 @@
-# Configuration evaluated in the paper (Sec. VI-A): 12-layer GPT-2-small backbone (hidden 768),
+# Reference configuration for the paper (Sec. VI-A): 12-layer GPT-2-small backbone (hidden 768),
 # K = 3 decision blocks, two three-layer GNN encoders with 128-dimensional outputs, stage-specific LoRA,
 # AdamW with learning rate 1e-4, weight decay 1e-4, 2,000 warm-up steps and gradient clipping at 0.5.
 model:
@@ -37,6 +37,6 @@ train:
   log_every: 50
   eval_every: 2000
   seed: 0
-  per_trajectory_loss: false
+  per_trajectory_loss: false  # sum action losses per attempt, without inverse-length weights
   completed_only: false
   amp: false

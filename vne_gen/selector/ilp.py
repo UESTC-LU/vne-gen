@@ -1,4 +1,4 @@
-"""Exact candidate-selection ILPs (Eq. 3 and Eq. 4) solved with HiGHS through ``scipy.optimize.milp``.
+"""Exact candidate-selection ILPs (Eq. 9 and Eq. 10) solved with HiGHS through ``scipy.optimize.milp``.
 
 .. math::
    \\max_f \\sum_{r}\\sum_{m\\in\\mathcal M_r} b_r f_{r,m}
@@ -28,10 +28,11 @@ class SelectionResult:
     solve_time_s: float = 0.0
     num_variables: int = 0
     num_constraints: int = 0
+    mip_gap: Optional[float] = None  # relative gap for the restricted proposal pool
 
     @property
     def feasible(self) -> bool:
-        return self.status in ("optimal", "time_limit") and (self.selected or self.revenue == 0.0)
+        return self.status in ("optimal", "time_limit") and (bool(self.selected) or self.revenue == 0.0)
 
 
 DEFAULT_BACKEND = "highs"
@@ -68,7 +69,7 @@ def solve_selection(
             props.append((r_idx, p))
     nvar = len(props)
     if nvar == 0:
-        return SelectionResult(status="optimal", solve_time_s=time.time() - t0)
+        return SelectionResult(status="optimal", mip_gap=0.0, solve_time_s=time.time() - t0)
     R = len(pools)
     if alpha is None:
         alpha = np.ones((R, 1), dtype=np.int8)
@@ -105,7 +106,7 @@ def solve_selection(
     ub_cap = np.tile(cap, T)[used_rows]
     result = SelectionResult(num_variables=nvar, num_constraints=R + int(A_cap.shape[0]))
     if backend == "gurobi":
-        x, status = _solve_gurobi(c, A_req, A_cap, ub_cap, time_limit, mip_rel_gap)
+        x, status, result.mip_gap = _solve_gurobi(c, A_req, A_cap, ub_cap, time_limit, mip_rel_gap)
     else:
         constraints = [LinearConstraint(A_req, -np.inf, 1.0)]
         if A_cap.shape[0] > 0:
@@ -115,22 +116,20 @@ def solve_selection(
             options["time_limit"] = float(time_limit)
         res = milp(c, constraints=constraints, integrality=np.ones(nvar), bounds=Bounds(0, 1), options=options)
         x = None if res.x is None else np.asarray(res.x)
-        status = "optimal" if res.status == 0 else ("infeasible" if res.status == 2 else "time_limit")
+        status = {0: "optimal", 1: "time_limit", 2: "infeasible"}.get(res.status, "no_solution")
+        gap = getattr(res, "mip_gap", None)
+        if gap is not None and np.isfinite(gap):
+            result.mip_gap = float(gap)
     result.solve_time_s = time.time() - t0
-    if x is None:
-        result.status = status if status in ("infeasible",) else "no_solution"
+    if x is None or not np.all(np.isfinite(x)) or np.any(np.minimum(abs(x), abs(1 - x)) > 1e-5):
+        result.status = "infeasible" if status == "infeasible" else "no_solution"
         return result
     chosen = [props[j][1] for j in np.flatnonzero(x > 0.5)]
-    # a request may only appear once (guard against numerical noise)
-    seen = set()
-    selected = []
-    for p in chosen:
-        if p.request_id in seen:
-            continue
-        seen.add(p.request_id)
-        selected.append(p)
-    result.selected = selected
-    result.revenue = float(sum(p.revenue for p in selected))
+    # Do not silently repair a malformed solution and label the repair optimal.
+    if len({p.request_id for p in chosen}) != len(chosen):
+        raise RuntimeError("selection solver returned duplicate requests")
+    result.selected = chosen
+    result.revenue = float(sum(p.revenue for p in chosen))
     result.status = status
     return result
 
@@ -153,9 +152,9 @@ def _solve_gurobi(c, A_req, A_cap, ub_cap, time_limit, mip_rel_gap):
         model.addConstr(A_cap @ x <= ub_cap)
     model.optimize()
     if model.SolCount == 0:
-        return None, "infeasible" if model.Status == GRB.INFEASIBLE else "no_solution"
-    status = "optimal" if model.Status == GRB.OPTIMAL else "time_limit"
-    return np.asarray(x.X), status
+        return None, "infeasible" if model.Status == GRB.INFEASIBLE else "no_solution", None
+    status = {GRB.OPTIMAL: "optimal", GRB.TIME_LIMIT: "time_limit"}.get(model.Status, "no_solution")
+    return np.asarray(x.X), status, float(model.MIPGap) if np.isfinite(model.MIPGap) else None
 
 
 def check_selection(selected: Sequence[Proposal], capacity_node: np.ndarray, capacity_link: np.ndarray,

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from typing import List, Optional
 
 import torch
@@ -10,8 +9,6 @@ import torch.nn as nn
 
 from .config import ModelConfig
 from .lora import LoRAConv1D, inject_lora, set_lora_stage
-
-logger = logging.getLogger(__name__)
 
 
 class CausalBackbone(nn.Module):
@@ -25,19 +22,17 @@ class CausalBackbone(nn.Module):
         if cfg.backbone == "gpt2":
             from transformers import GPT2Config, GPT2Model
 
-            model = None
             if backbone_config is not None:  # rebuild the exact architecture stored in a checkpoint
                 model = GPT2Model(GPT2Config.from_dict(dict(backbone_config)))
             elif cfg.pretrained:
+                # A failed download must not silently change the paper's initialization.
                 try:
-                    try:
-                        model = GPT2Model.from_pretrained(cfg.pretrained, attn_implementation="eager")
-                    except TypeError:  # older transformers without the attn_implementation argument
-                        model = GPT2Model.from_pretrained(cfg.pretrained)
-                except Exception as exc:  # offline machine / unknown name: fall back to random init
-                    logger.warning("could not load pretrained backbone '%s' (%s); using random initialisation",
-                                   cfg.pretrained, exc)
-            if model is None:
+                    model = GPT2Model.from_pretrained(cfg.pretrained, attn_implementation="eager")
+                except TypeError as exc:  # older transformers
+                    if "attn_implementation" not in str(exc):
+                        raise
+                    model = GPT2Model.from_pretrained(cfg.pretrained)
+            else:  # explicit random initialization, e.g. configs/tiny.yaml
                 config = GPT2Config(vocab_size=8, n_positions=max(64, 4 * cfg.context_blocks), n_embd=cfg.d_model,
                                     n_layer=cfg.n_layer, n_head=cfg.n_head, attn_implementation="eager")
                 model = GPT2Model(config)

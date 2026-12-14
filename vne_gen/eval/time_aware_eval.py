@@ -13,7 +13,7 @@ import numpy as np
 from ..env.simulator import run_online
 from ..problem.generators import WorkloadConfig, generate_workload
 from ..selector.offline import CandidatePoolSelector, SelectorConfig
-from .online_eval import build_substrate
+from .online_eval import build_substrate, decoding_metadata, seeded_solver
 from .stats import summarize_runs
 
 logger = logging.getLogger(__name__)
@@ -27,12 +27,13 @@ class TimeAwareEvalConfig:
     seeds: Sequence[int] = (0, 1, 2, 3, 4, 5, 6)
     rounds: int = 5
     schedule: Sequence = (1.0,)
-    fixed_rounds: bool = False
-    time_limit: Optional[float] = 300.0
+    fixed_rounds: bool = True
+    time_limit: Optional[float] = None
     run_sequential: bool = True
     run_joint: bool = True
     workload: WorkloadConfig = field(default_factory=WorkloadConfig)
     reference: str = "NEA-Rank"
+    require_optimal: bool = True
 
 
 def episode_for(seed: int, lam: float, size: int, cfg: WorkloadConfig = WorkloadConfig()):
@@ -48,16 +49,19 @@ def evaluate_time_aware(sources: Dict[str, object], cfg: TimeAwareEvalConfig, ou
             requests = episode_for(seed, lam, cfg.episode_size, cfg.workload)
             for name, source in sources.items():
                 if cfg.run_sequential and hasattr(source, "embed"):
-                    res = run_online(substrate, requests, source, with_departures=True)
+                    res = run_online(substrate, requests, seeded_solver(source, seed), with_departures=True)
                     runs.append({"variant": "sequential", "source": name, "seed": seed, "lambda": lam,
                                  "revenue": res.total_revenue, "total_cost": res.total_cost, "r2c_lt": res.r2c_lt,
-                                 "mean_r2c": res.mean_r2c, "num_selected": len(res.admitted)})
+                                 "mean_r2c": res.mean_r2c, "num_selected": len(res.admitted),
+                                 **decoding_metadata(source)})
                     logger.info("sequential %s | lambda=%.2f seed=%d | revenue %.1f", name, lam, seed, res.total_revenue)
                 if cfg.run_joint:
                     scfg = SelectorConfig(setting="ta", rounds=cfg.rounds, schedule=cfg.schedule,
-                                          fixed_rounds=cfg.fixed_rounds, time_limit=cfg.time_limit, seed=seed)
+                                          fixed_rounds=cfg.fixed_rounds, time_limit=cfg.time_limit, seed=seed,
+                                          require_optimal=cfg.require_optimal)
                     out = CandidatePoolSelector(substrate, requests, source, scfg).run()
-                    runs.append({"variant": "joint", "source": name, "seed": seed, "lambda": lam, **out.summary()})
+                    runs.append({"variant": "joint", "source": name, "seed": seed, "lambda": lam,
+                                 **out.summary(), **decoding_metadata(source, joint=True)})
                     logger.info("time-aware %s | lambda=%.2f seed=%d | revenue %.1f", name, lam, seed, out.revenue)
     summary = {}
     for lam in cfg.arrival_rates:
