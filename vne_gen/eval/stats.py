@@ -34,7 +34,7 @@ def summarize_runs(per_seed: Dict[str, List[float]], reference: str = None) -> D
         if reference is not None and reference in per_seed and name != reference:
             ref = per_seed[reference]
             ref_mean = float(np.mean(ref))
-            entry["gain_over_reference_pct"] = 100.0 * (m - ref_mean) / ref_mean if ref_mean else float("nan")
+            entry["gain_over_reference_pct"] = 100.0 * (m - ref_mean) / ref_mean if ref_mean else None
             pm, plo, phi = paired_ci(vals, ref)
             entry.update({"paired_diff_mean": pm, "paired_ci_low": plo, "paired_ci_high": phi})
         out[name] = entry
