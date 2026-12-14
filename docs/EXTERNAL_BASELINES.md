@@ -7,8 +7,8 @@ the three ranking heuristics and a compact MCTS only; the learned baselines live
 
 | Method | Official code |
 |---|---|
-| A3C-GCN [9], FlagVNE [13], HRL-ACRA [12], MCTS [7] and the ranking heuristics | the `virne` benchmark library (`https://github.com/GeminiLight/virne`) |
-| GAL-VNE [11] | `https://github.com/Thinklab-SJTU/GAL-VNE` |
+| A3C-GCN [9], FlagVNE [12], HRL-ACRA [11], MCTS [7] and the ranking heuristics | the `virne` benchmark library (`https://github.com/GeminiLight/virne`) |
+| GAL-VNE [22] | `https://github.com/Thinklab-SJTU/GAL-VNE` |
 
 ## The solver interface
 
