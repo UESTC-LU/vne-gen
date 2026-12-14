@@ -11,13 +11,14 @@ alternates learned decisions and deterministic routing:
    and return failure;
 6. update the partial mapping, the residual profile, the return-to-go :math:`R_{k+1}=R_k-g_k` and the context.
 
-Online VNE uses greedy decoding with :math:`R_0^{on}=R^\\star(|V_r|)` (Eq. 8); offline and time-aware offline
-VNE use stochastic decoding with :math:`R_0^{off}(\\rho)=\\rho R^\\star(|V_r|)` (Eq. 9).
+All three paper settings draw stochastic samples at the size-conditioned target of Eq. (8).
+Greedy online decoding and non-unit target multipliers are optional controls.
 """
 
 from __future__ import annotations
 
 import logging
+from copy import copy
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -50,6 +51,7 @@ class VNEGenGenerator:
         ordering: str = "learned",
         temperature: float = 1.0,
         seed: int = 0,
+        online_decoding: str = "stochastic",
     ) -> None:
         self.model = model.eval()
         self.device = device or next(model.parameters()).device
@@ -61,10 +63,32 @@ class VNEGenGenerator:
         if ordering not in ORDERINGS:
             raise ValueError(f"ordering must be one of {ORDERINGS}")
         self.ordering = ordering
+        if online_decoding not in ("stochastic", "greedy"):
+            raise ValueError("online_decoding must be stochastic or greedy")
+        self.online_decoding = online_decoding
         self.temperature = float(temperature)
+        if not np.isfinite(self.temperature) or self.temperature <= 0:
+            raise ValueError("temperature must be finite and positive")
+        self.seed = int(seed)
         self.rng = np.random.default_rng(seed)
         self.K = cfg.context_blocks
         self.last_attempt: Optional[MappingAttempt] = None
+
+    def with_decoding_seed(self, seed: int) -> VNEGenGenerator:
+        """Share the frozen model while isolating the RNG and attempt state of an evaluation run."""
+        generator = copy(self)
+        generator.seed = int(seed)
+        generator.rng = np.random.default_rng(seed)
+        generator.last_attempt = None
+        return generator
+
+    def decoding_settings(self, joint: bool = False) -> dict:
+        return {
+            "mode": "stochastic" if joint else self.online_decoding,
+            "temperature": self.temperature,
+            "ordering": self.ordering,
+            "seed_key": ["seed", "request_id", "zero_based_call_index"],
+        }
 
     # ------------------------------------------------------------------ return targets
     def return_target(self, num_nodes: int, rho: float = 1.0) -> float:
@@ -76,17 +100,17 @@ class VNEGenGenerator:
         return rho * self.return_table[nearest]
 
     # ------------------------------------------------------------------ decoding helpers
-    def _select(self, logits: torch.Tensor, feasible: np.ndarray, stochastic: bool) -> int:
+    def _select(self, logits: torch.Tensor, feasible: np.ndarray, stochastic: bool,
+                rng: np.random.Generator) -> int:
         logits = logits.detach().float().cpu().numpy()
         logits = np.where(feasible, logits, -np.inf)
         if not stochastic:
             return int(np.argmax(logits))
-        z = logits / max(self.temperature, 1e-6)
-        z = z - z[feasible].max()
+        z = (logits.astype(np.float64) - logits[feasible].max()) / self.temperature
         p = np.exp(z)
         p[~feasible] = 0.0
         p = p / p.sum()
-        return int(self.rng.choice(len(p), p=p))
+        return int(rng.choice(len(p), p=p))
 
     def _fixed_order_choice(self, request: Request, feasible: np.ndarray, fixed_order: List[int]) -> int:
         for v in fixed_order:
@@ -94,7 +118,7 @@ class VNEGenGenerator:
                 return int(v)
         raise RuntimeError("no feasible virtual node in the fixed order")  # pragma: no cover
 
-    def _fixed_order(self, request: Request) -> List[int]:
+    def _fixed_order(self, request: Request, rng: np.random.Generator) -> List[int]:
         n = request.num_nodes
         if self.ordering == "ascending_id":
             return list(range(n))
@@ -102,7 +126,7 @@ class VNEGenGenerator:
             deg = np.array([request.degree(i) for i in range(n)])
             return [int(i) for i in np.lexsort((np.arange(n), -deg))]
         if self.ordering == "fixed_random":
-            return [int(i) for i in self.rng.permutation(n)]
+            return [int(i) for i in rng.permutation(n)]
         return []
 
     # ------------------------------------------------------------------ Algorithm 1
@@ -113,14 +137,18 @@ class VNEGenGenerator:
         substrate: Substrate,
         profile: CapacityProfile,
         R0: Optional[float] = None,
-        stochastic: bool = False,
+        stochastic: bool = True,
+        rng: Optional[np.random.Generator] = None,
     ) -> Tuple[Optional[Mapping], MappingAttempt]:
         """Construct a complete validated mapping or fail; returns ``(mapping or None, attempt)``."""
         model = self.model
         dev = self.device
         attempt = MappingAttempt(substrate, request, profile)
         R = float(R0 if R0 is not None else self.return_target(request.num_nodes))
-        fixed_order = self._fixed_order(request) if self.ordering != "learned" else None
+        # A fixed ordering must not shift the random draws used by the substrate pointer.
+        call_rng = self.rng if rng is None else rng
+        order_rng, v_rng, u_rng = (np.random.default_rng(x) for x in call_rng.bit_generator.random_raw(3))
+        fixed_order = self._fixed_order(request, order_rng) if self.ordering != "learned" else None
         # cached window of structured tokens (return, state token, action token, timestep)
         rtg_hist: List[float] = []
         state_hist: List[torch.Tensor] = []
@@ -149,7 +177,7 @@ class VNEGenGenerator:
                 v = self._fixed_order_choice(request, fv, fixed_order)
             else:
                 logits_v = model.decode_step("V", rtg_hist, state_hist, action_hist, t_hist, None, h_req, fv_t)
-                v = self._select(logits_v, fv, stochastic)
+                v = self._select(logits_v, fv, stochastic, v_rng)
             fs = attempt.feasible_substrate_mask(v)
             if not fs.any():  # cannot happen when v in F_V (the residual state is unchanged between stages)
                 attempt.terminate_empty()
@@ -158,7 +186,7 @@ class VNEGenGenerator:
             half_tok = model.half_action_proj(h_req[v])
             logits_u = model.decode_step("S", rtg_hist, state_hist, action_hist, t_hist, half_tok, h_sub,
                                          torch.as_tensor(fs, device=dev))
-            u = self._select(logits_u, fs, stochastic)
+            u = self._select(logits_u, fs, stochastic, u_rng)
             # complete the current block's action token before the next decision
             action_hist[-1] = model.action_proj(torch.cat([h_req[v], h_sub[u]], dim=-1))
             reward, done = attempt.step(v, u)
@@ -172,21 +200,23 @@ class VNEGenGenerator:
 
     # ------------------------------------------------------------------ selector interfaces
     def embed(self, request: Request, substrate: Substrate, profile: CapacityProfile) -> Optional[Mapping]:
-        """Online VNE: one greedy call with the size-conditioned return target (Eq. 8)."""
-        mapping, _ = self.generate(request, substrate, profile, R0=self.return_target(request.num_nodes), stochastic=False)
+        """One online or sequential call per request, with the same seed as its first joint call."""
+        rng = np.random.default_rng([self.seed, request.id, 0])
+        mapping, _ = self.generate(request, substrate, profile,
+                                   stochastic=self.online_decoding == "stochastic", rng=rng)
         return mapping
 
     def propose(self, request: Request, substrate: Substrate, profile: CapacityProfile, rho: float = 1.0,
                 rng: Optional[np.random.Generator] = None) -> Optional[Mapping]:
-        """Offline / time-aware VNE: one stochastic call with :math:`R_0^{off}(\\rho)` (Eq. 9)."""
-        if rng is not None:
-            self.rng = rng
-        mapping, _ = self.generate(request, substrate, profile, R0=self.return_target(request.num_nodes, rho), stochastic=True)
+        """Sample one proposal without retaining the selector's per-call RNG."""
+        mapping, _ = self.generate(request, substrate, profile, R0=self.return_target(request.num_nodes, rho),
+                                   stochastic=True, rng=rng)
         return mapping
 
 
 def load_generator(checkpoint_path: str, device: Optional[str] = None, ordering: str = "learned",
-                   temperature: float = 1.0, seed: int = 0) -> VNEGenGenerator:
+                   temperature: float = 1.0, seed: int = 0,
+                   online_decoding: str = "stochastic") -> VNEGenGenerator:
     """Load a trained checkpoint (model weights, config and the :math:`R^\\star(n)` table) as a frozen generator."""
     dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     try:
@@ -204,4 +234,4 @@ def load_generator(checkpoint_path: str, device: Optional[str] = None, ordering:
         p.requires_grad_(False)
     feature_cfg = FeatureConfig(**ckpt["feature_config"]) if "feature_config" in ckpt else None
     return VNEGenGenerator(model, ckpt["return_table"], dev, feature_cfg, ordering=ordering,
-                           temperature=temperature, seed=seed)
+                           temperature=temperature, seed=seed, online_decoding=online_decoding)
