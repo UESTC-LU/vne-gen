@@ -4,12 +4,8 @@
 Examples:
     python scripts/train.py --config configs/paper.yaml --corpus data/corpus_geant.pkl.gz --out runs/paper
     python scripts/train.py --config configs/tiny.yaml  --corpus data/corpus_small.pkl.gz --out runs/tiny
-    # ablations (Sec. VI-C)
-    python scripts/train.py --config configs/paper.yaml --corpus ... --out runs/shared_adapter --set model.shared_adapter=true
-    python scripts/train.py --config configs/paper.yaml --corpus ... --out runs/no_mp         --set model.message_passing=false
-    python scripts/train.py --config configs/paper.yaml --corpus ... --out runs/bc            --set model.backbone=mlp
-    python scripts/train.py --config configs/paper.yaml --corpus ... --out runs/no_return     --set model.return_conditioning=false
-    python scripts/train.py --config configs/paper.yaml --corpus ... --out runs/completed    --set train.completed_only=true
+    # Matched training budgets for all ablations (Sec. VI-C)
+    bash scripts/run_ablations.sh data/corpus_geant.pkl.gz runs/paper/vne_gen.pt
 """
 
 from __future__ import annotations
@@ -33,6 +29,8 @@ def main() -> None:
     p.add_argument("--corpus", required=True)
     p.add_argument("--out", default="runs/vne_gen")
     p.add_argument("--device", default=None)
+    p.add_argument("--match-budget", metavar="FULL_CKPT",
+                   help="Use actual optimizer steps and batch size from a full-model checkpoint")
     p.add_argument("--set", nargs="*", default=[], help="overrides, e.g. model.lora_rank=32 train.epochs=5")
     args = p.parse_args()
     setup_logging(log_file=os.path.join(args.out, "train.log"))
@@ -43,18 +41,22 @@ def main() -> None:
     import torch  # noqa: WPS433
 
     from vne_gen.model.vne_gen import VNEGenModel
-    from vne_gen.train.trainer import Trainer, split_records
+    from vne_gen.train.trainer import Trainer, match_training_budget, split_records
 
+    if args.match_budget:
+        match_training_budget(train_cfg, args.match_budget)
+        log.info("matching %s: %d updates at batch size %d", args.match_budget,
+                 train_cfg.max_steps, train_cfg.batch_size)
     substrate, records, meta = load_corpus(args.corpus)
     log.info("corpus: %d attempts, %d transitions, %.1f%% completed", meta.num_attempts, meta.num_transitions,
              100 * meta.completed_fraction)
-    return_table = compute_return_table(records)
-    log.info("R*(n) table: %s", {k: round(v, 4) for k, v in return_table.items()})
     feature_cfg = FeatureConfig(cap_scale=model_cfg.cap_scale, demand_scale=model_cfg.demand_scale,
                                 max_request_nodes=model_cfg.max_request_nodes)
     train_recs, val_recs = split_records(records, train_cfg.val_fraction, train_cfg.seed)
     train_ds = TrajectoryDataset(substrate, train_recs, model_cfg.context_blocks, feature_cfg, train_cfg.completed_only)
     val_ds = TrajectoryDataset(substrate, val_recs, model_cfg.context_blocks, feature_cfg, train_cfg.completed_only)
+    return_table = compute_return_table(train_ds.records)
+    log.info("R*(n) from training attempts: %s", {k: round(v, 4) for k, v in return_table.items()})
     log.info("train transitions %d | val transitions %d", len(train_ds), len(val_ds))
     model = VNEGenModel(model_cfg)
     total, trainable = model.parameter_counts()
