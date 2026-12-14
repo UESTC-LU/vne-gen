@@ -21,7 +21,7 @@ class TrainConfig:
     log_every: int = 50
     eval_every: int = 1000
     seed: int = 0
-    per_trajectory_loss: bool = False  # weight transitions by 1/T_tau (expectation over trajectories)
+    per_trajectory_loss: bool = False  # optional inverse-length weighting instead of the paper’s sum per attempt
     completed_only: bool = False  # ablation: drop terminated mapping attempts from the corpus
     amp: bool = False
 
