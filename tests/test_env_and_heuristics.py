@@ -8,6 +8,7 @@ from vne_gen.env.mapping_env import MappingAttempt, replay_attempt
 from vne_gen.env.simulator import run_online
 from vne_gen.heuristics import MCTSSolver, make_rank_solver
 from vne_gen.problem.feasibility import validate_mapping
+from vne_gen.problem.request import Request
 from vne_gen.train.return_table import compute_return_table
 
 
@@ -115,3 +116,60 @@ def test_corpus_dataset_collate(geant, tmp_path):
         n = batch["request_size"][b]
         for a, c in zip(r[:-1], r[1:]):
             assert a - c == pytest.approx(1.0 / n, abs=1e-5)
+
+
+def test_blocked_teacher_node_has_no_spurious_action(geant, monkeypatch):
+    req = Request(0, [[1] * 3, [2] * 3, [1] * 3], [(0, 1), (1, 2)], [1, 1])
+    profile = geant.base_profile()
+    profile.node[:] = 1
+    solver = make_rank_solver("nea")
+    monkeypatch.setattr(solver, "virtual_order", lambda request: [0, 1, 2])
+    attempt = solver.run_attempt(req, geant, profile)
+    assert attempt.done and not attempt.success and len(attempt.actions) == 1
+    assert attempt.rewards == pytest.approx([1 / 3])
+    assert attempt.returns_to_go() == pytest.approx([0.0, -1 / 3])
+    assert not attempt.placed and not attempt.link_paths
+    np.testing.assert_array_equal(attempt.residual_node, profile.node)
+    record = attempt.record()
+    prefix = replay_attempt(geant, record, upto=1)
+    assert not prefix.done and prefix.feasible_virtual_nodes() == [2]
+    replay = replay_attempt(geant, record)
+    assert replay.done and replay.returns_to_go() == pytest.approx([0.0, -1 / 3])
+    ds = TrajectoryDataset(geant, [record])
+    assert len(ds) == 1 and ds[0].rtg[-1] == pytest.approx(0.0)
+    record.actions.append((1, 0))
+    record.rewards.append(-1 / 3)
+    with pytest.raises(ValueError, match="Masked training action"):
+        TrajectoryDataset(geant, [record])[1]
+
+
+def test_routing_failure_rolls_back_and_penalizes_once(geant):
+    req = Request(0, [[1] * 3] * 3, [(0, 1), (1, 2)], [1, 2])
+    profile = geant.base_profile()
+    profile.link[:] = 1
+    attempt = MappingAttempt(geant, req, profile)
+    attempt.step(0, 0)
+    attempt.step(1, 1)
+    assert attempt.link_paths and np.any(attempt.residual_link < profile.link)
+    attempt.step(2, 2)
+    assert attempt.done and attempt.failure_reason == "routing_infeasible"
+    assert attempt.actions == [(0, 0), (1, 1), (2, 2)] and attempt.terminal_reward == 0
+    assert attempt.rewards == pytest.approx([1 / 3, 1 / 3, -1 / 3])
+    assert not attempt.order and not attempt.link_paths and not attempt.placed
+    np.testing.assert_array_equal(attempt.residual_node, profile.node)
+    np.testing.assert_array_equal(attempt.residual_link, profile.link)
+
+
+def test_collection_respects_total_with_fractional_quotas(geant):
+    records, meta = collect_corpus(geant, total_attempts=3, arrivals_per_episode=3)
+    assert len(records) == meta.num_attempts == 3
+    assert meta.sources == {"GRC-Rank": 1, "NRM-Rank": 1, "NEA-Rank": 1}
+
+
+def test_invalid_completed_proposal_is_rejected(geant, workload, monkeypatch):
+    monkeypatch.setattr("vne_gen.env.mapping_env.is_feasible", lambda *args: False)
+    attempt = make_rank_solver("nea").run_attempt(workload[0], geant, geant.base_profile())
+    assert attempt.done and not attempt.success and attempt.failure_reason == "validation_failed"
+    assert not attempt.placed and not attempt.link_paths
+    np.testing.assert_array_equal(attempt.residual_node, geant.node_cap)
+    np.testing.assert_array_equal(attempt.residual_link, geant.link_cap)
