@@ -40,6 +40,9 @@ def main() -> None:
     p.add_argument("--baselines", default="nea", help="comma-separated: grc,nrm,nea,mcts")
     p.add_argument("--mcts-simulations", type=int, default=64)
     p.add_argument("--ordering", default="learned", help="learned | ascending_id | degree_desc | fixed_random")
+    p.add_argument("--decoding", choices=("stochastic", "greedy"), default="stochastic",
+                   help="VNE-Gen decoding mode (paper default: stochastic)")
+    p.add_argument("--temperature", type=float, default=1.0)
     p.add_argument("--device", default=None)
     p.add_argument("--out", default="results/online.json")
     args = p.parse_args()
@@ -47,7 +50,8 @@ def main() -> None:
     rates = [float(x) for x in args.rates.split(",") if x]
     seeds = [int(x) for x in args.seeds.split(",") if x]
     solvers = build_baselines([b for b in args.baselines.split(",") if b], mcts_simulations=args.mcts_simulations)
-    gen = load_generator_if_given(args.checkpoint, device=args.device, ordering=args.ordering)
+    gen = load_generator_if_given(args.checkpoint, device=args.device, ordering=args.ordering,
+                                  temperature=args.temperature, online_decoding=args.decoding)
     if gen is not None:
         name = "VNE-Gen" if args.ordering == "learned" else f"VNE-Gen[{args.ordering}]"
         solvers[name] = gen
