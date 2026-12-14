@@ -1,19 +1,20 @@
 """Offline and time-aware offline proposal selection (Algorithm 2, Sec. V-B/V-C).
 
 Each generation round makes the scheduled proposal calls for every request under a request-specific
-supplied capacity profile, deduplicates proposals by allocation signature, re-solves the exact
-candidate-selection ILP (Eq. 3 or Eq. 4) over the accumulated pools and keeps the highest-revenue feasible
+supplied capacity profile, deduplicates proposals by allocation signature, re-solves the
+candidate-selection ILP (Eq. 9 or Eq. 10) over the accumulated pools and keeps the highest-revenue feasible
 selection found so far.  From the second round on, the supplied profile of request ``r`` is the capacity
-remaining after subtracting the selected allocations of all *other* requests (Eq. 10), or, in the time-aware
-setting, the componentwise minimum of that residual over the activity interval of ``r`` (Eq. 11).  The
+remaining after subtracting the selected allocations of all *other* requests (Eq. 11), or, in the time-aware
+setting, the componentwise minimum of that residual over the activity interval of ``r`` (Eq. 12).  The
 ``base`` profile mode (control experiment) keeps supplying the physical capacity :math:`C_S` in every round.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -31,15 +32,16 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class SelectorConfig:
-    setting: str = "off"  # "off" (Eq. 3 / Eq. 10) or "ta" (Eq. 4 / Eq. 11)
+    setting: str = "off"  # "off" (Eq. 3 / Eq. 11) or "ta" (Eq. 4 / Eq. 12)
     rounds: int = 5  # round limit I_max
     schedule: Sequence[Sequence[float]] = ((1.0),)  # S_i: return scales per attempt, per round (cycled)
     fixed_rounds: bool = False  # complete every prescribed round (no early stopping)
     time_limit: Optional[float] = 300.0  # seconds per ILP solve
-    profile_mode: str = "selector"  # "selector" (Eq. 10/11) or "base" (always C_S)
+    profile_mode: str = "selector"  # "selector" (Eq. 11/12) or "base" (always C_S)
     compute_conflicts: bool = True
     max_conflict_candidates: int = 1500
     seed: int = 0
+    require_optimal: bool = False  # controlled comparisons must certify each restricted ILP
 
     def round_schedule(self, i: int) -> List[float]:
         sched = self.schedule
@@ -60,10 +62,11 @@ class RoundDiagnostics:
     num_valid: int
     num_new_signatures: int
     total_signatures: int
-    conflict_rate: float
+    conflict_rate: Optional[float]
     generation_time_s: float
     selection_time_s: float
     r2c_lt: float
+    mip_gap: Optional[float] = None
 
 
 @dataclass
@@ -98,6 +101,7 @@ class OfflineRunResult:
             "r2c_lt": self.r2c_lt,
             "mean_r2c": self.mean_r2c,
             "rounds_completed": len(self.rounds),
+            "rounds": [asdict(r) for r in self.rounds],
             "generation_time_s": self.generation_time_s,
             "selection_time_s": self.selection_time_s,
             "round_revenues": [r.revenue for r in self.rounds],
@@ -117,7 +121,6 @@ class CandidatePoolSelector:
         self.requests = list(requests)
         self.source = source
         self.cfg = cfg
-        self.rng = np.random.default_rng(cfg.seed)
         self.index = {r.id: i for i, r in enumerate(self.requests)}
         self.base = substrate.base_profile()
         if cfg.setting == "ta":
@@ -127,7 +130,7 @@ class CandidatePoolSelector:
             self.slots = [(0.0, float("inf"))]
             self.alpha = np.ones((len(self.requests), 1), dtype=np.int8)
 
-    # ------------------------------------------------------------------ capacity feedback (Eq. 10 / 11)
+    # ------------------------------------------------------------------ capacity feedback (Eq. 11 / 12)
     def supplied_profiles(self, selection: Sequence[Proposal]) -> List[CapacityProfile]:
         if self.cfg.profile_mode == "base":
             return [self.base.copy() for _ in self.requests]
@@ -161,15 +164,16 @@ class CandidatePoolSelector:
         return profiles
 
     # ------------------------------------------------------------------ diagnostics
-    def _conflict_rate(self, pools: Sequence[ProposalPool]) -> float:
+    def _conflict_rate(self, pools: Sequence[ProposalPool]) -> Optional[float]:
         props = [(r_idx, p) for r_idx, pool in enumerate(pools) for p in pool]
         P = len(props)
         if P < 2 or P > self.cfg.max_conflict_candidates:
-            return float("nan")
+            return None
         alloc = np.stack([np.concatenate([p.allocation.node.reshape(-1), p.allocation.link]) for _, p in props])
         cap = np.concatenate([self.base.node.reshape(-1), self.base.link])
         req = np.array([r for r, _ in props])
-        overlap = (self.alpha[req] @ self.alpha[req].T) > 0  # pairs whose activity intervals share a slot
+        active = self.alpha[req].astype(bool)
+        overlap = active @ active.T  # boolean product avoids int8 overflow for long overlaps
         pairs = 0
         conflicts = 0
         for i in range(P):
@@ -182,7 +186,7 @@ class CandidatePoolSelector:
             if cand.size:
                 exceeded = np.any(alloc[cand] + alloc[i][None, :] > cap[None, :], axis=1)
                 conflicts += int(exceeded.sum())
-        return conflicts / pairs if pairs else float("nan")
+        return conflicts / pairs if pairs else None
 
     # ------------------------------------------------------------------ Algorithm 2
     def run(self) -> OfflineRunResult:
@@ -192,18 +196,23 @@ class CandidatePoolSelector:
         best_revenue = 0.0
         result = OfflineRunResult(setting=cfg.setting, source=getattr(self.source, "name", "source"))
         prev_selection: List[Proposal] = []
+        calls_per_request = 0
         for i in range(1, cfg.rounds + 1):
             profiles = [self.base.copy() for _ in self.requests] if i == 1 else self.supplied_profiles(prev_selection)
+            schedule = cfg.round_schedule(i)
             t_gen = time.time()
             num_calls = num_valid = num_new = 0
             for r_idx, req in enumerate(self.requests):
-                for rho in cfg.round_schedule(i):
+                for call_index, rho in enumerate(schedule, start=calls_per_request):
+                    # Equal per-request budgets use equal random streams even if earlier attempts failed
+                    # at different steps, or both calls are grouped into the same round.
+                    rng = np.random.default_rng([cfg.seed, req.id, call_index])
                     profile = profiles[r_idx].copy()  # fresh copy per attempt
                     if isinstance(self.source, PortfolioSource):
-                        mappings = self.source.propose_all(req, self.substrate, profile, rho, self.rng)
+                        mappings = self.source.propose_all(req, self.substrate, profile, rho, rng)
                         num_calls += len(self.source.sources)
                     else:
-                        m = self.source.propose(req, self.substrate, profile, rho, self.rng)
+                        m = self.source.propose(req, self.substrate, profile, rho, rng)
                         mappings = [m] if m is not None else []
                         num_calls += 1
                     for m in mappings:
@@ -212,6 +221,7 @@ class CandidatePoolSelector:
                         num_valid += 1
                         if pools[r_idx].add(Proposal.build(req, m, self.substrate, getattr(self.source, "name", ""))):
                             num_new += 1
+            calls_per_request += len(schedule)
             gen_time = time.time() - t_gen
             # selection over all accumulated pools
             t_sel = time.time()
@@ -219,18 +229,23 @@ class CandidatePoolSelector:
                                   None if cfg.setting == "off" else self.alpha, time_limit=cfg.time_limit)
             sel_time = time.time() - t_sel
             current = list(best)  # B^(i) <- B_best
-            if sel.feasible and check_selection(sel.selected, self.base.node, self.base.link,
-                                                None if cfg.setting == "off" else self.alpha, self.index):
+            valid = sel.feasible and check_selection(sel.selected, self.base.node, self.base.link,
+                                                     None if cfg.setting == "off" else self.alpha, self.index)
+            if cfg.require_optimal and (sel.status != "optimal" or not valid):
+                raise RuntimeError(f"Round {i}: an optimal validated selection is required "
+                                   f"(status={sel.status}, valid={valid})")
+            if valid:
                 current = list(sel.selected)
-            current_revenue = float(sum(p.revenue for p in current))
-            improved = current_revenue > best_revenue
+            current_revenue = math.fsum(p.revenue for p in current)
+            improved = current_revenue > best_revenue + 1e-9  # revenue is in multiples of 1/3
             if improved:
                 best, best_revenue = list(current), current_revenue
             total_sigs = sum(len(p) for p in pools)
             diag = RoundDiagnostics(
-                round=i, revenue=current_revenue, ilp_status=sel.status, num_calls=num_calls, num_valid=num_valid,
+                round=i, revenue=current_revenue, ilp_status=sel.status, mip_gap=sel.mip_gap,
+                num_calls=num_calls, num_valid=num_valid,
                 num_new_signatures=num_new, total_signatures=total_sigs,
-                conflict_rate=self._conflict_rate(pools) if cfg.compute_conflicts else float("nan"),
+                conflict_rate=self._conflict_rate(pools) if cfg.compute_conflicts else None,
                 generation_time_s=gen_time, selection_time_s=sel_time,
                 r2c_lt=long_term_r2c([p.revenue for p in current], [p.cost for p in current]),
             )
