@@ -1,4 +1,4 @@
-"""Online selector (Sec. V-C): one greedy generator call under the current residual profile, immediate commit."""
+"""Online selector (Sec. V-A): one stochastic generator call under the current residual profile, immediate commit."""
 
 from __future__ import annotations
 
