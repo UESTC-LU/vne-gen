@@ -213,7 +213,7 @@ class VNEGenModel(nn.Module):
         return {"logits_V": logits_V, "logits_S": logits_S, "h_V": h_V, "h_S": h_S}
 
     def losses(self, out: Dict[str, torch.Tensor], batch: Dict[str, torch.Tensor],
-               per_trajectory: bool = False) -> Dict[str, torch.Tensor]:
+               per_trajectory: bool = False, steps_per_attempt: float = 1.0) -> Dict[str, torch.Tensor]:
         """Negative log-likelihoods of the two stages and the uncertainty-weighted total (Sec. IV-C)."""
         nll_V = F.cross_entropy(out["logits_V"], batch["target_v"], reduction="none")
         nll_S = F.cross_entropy(out["logits_S"], batch["target_u"], reduction="none")
@@ -221,7 +221,11 @@ class VNEGenModel(nn.Module):
             w = 1.0 / batch["num_steps"].float().clamp(min=1.0)
             w = w / w.sum() * w.numel()
             nll_V, nll_S = nll_V * w, nll_S * w
-        L_V, L_S = nll_V.mean(), nll_S.mean()
+        # Sec. IV-C averages sums, not means, over attempts. The loader samples
+        # emitted actions uniformly, so E[sum_k NLL_k] = (M/N) * E_action[NLL].
+        # Apply M/N to the two likelihoods only, before uncertainty weighting.
+        scale = 1.0 if per_trajectory else steps_per_attempt
+        L_V, L_S = scale * nll_V.mean(), scale * nll_S.mean()
         total = (L_V / (2 * torch.exp(2 * self.log_sigma_V)) + L_S / (2 * torch.exp(2 * self.log_sigma_S))
                  + self.log_sigma_V + self.log_sigma_S)
         with torch.no_grad():
